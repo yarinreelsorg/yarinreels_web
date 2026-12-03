@@ -101,15 +101,47 @@ export async function excluirSolicitacao(chaves: string[]) {
   revalidatePath("/admin/solicitacoes");
 }
 
+/** Acha o conteúdo do catálogo que corresponde ao título do pedido — primeiro
+ * por nome exato (normalizado), senão por aproximação (ILIKE). Sem isso o
+ * botão do aviso não tinha como saber PRA QUAL filme linkar. */
+async function acharConteudoPorTitulo(titulo: string): Promise<string | null> {
+  const { rows: exato } = await pool.query<{ cd_conteudo: string }>(
+    `SELECT cd_conteudo FROM "CONTEUDOS"
+     WHERE lower(regexp_replace(trim(nm_titulo), '\\s+', ' ', 'g')) = lower(regexp_replace(trim($1), '\\s+', ' ', 'g'))
+     ORDER BY ts_criacao DESC
+     LIMIT 1`,
+    [titulo]
+  );
+  if (exato[0]) return exato[0].cd_conteudo;
+
+  const { rows: aproximado } = await pool.query<{ cd_conteudo: string }>(
+    `SELECT cd_conteudo FROM "CONTEUDOS" WHERE nm_titulo ILIKE $1 ORDER BY ts_criacao DESC LIMIT 1`,
+    [`%${titulo}%`]
+  );
+  return aproximado[0]?.cd_conteudo ?? null;
+}
+
 /** Avisa por Telegram todo mundo que pediu aquele(s) título(s) (já trazido
  * pro catálogo) e remove os pedidos da lista. Aceita várias chaves (grafias
  * diferentes do mesmo drama): cada cliente recebe UM aviso só, mesmo que
  * tenha pedido mais de uma das grafias — mesmo bot do Mini App legado,
- * chamando a API HTTP do Telegram direto (esse app não roda o bot). */
+ * chamando a API HTTP do Telegram direto (esse app não roda o bot).
+ *
+ * O botão do aviso precisa saber pra qual filme abrir — antes ele só mandava
+ * pra conversa com o bot (sem o ?start=, sem levar a lugar nenhum). Agora
+ * busca o conteúdo cadastrado com esse título e linka direto nele, igual o
+ * /start do bot já faz pros links de divulgação manuais. */
 export async function avisarSolicitacao(chaves: string[], titulo: string) {
   if (chaves.length === 0) return;
   const botToken = process.env.BOT_TOKEN;
   if (!botToken) throw new Error("BOT_TOKEN não configurado neste app.");
+
+  const cdConteudo = await acharConteudoPorTitulo(titulo);
+  if (!cdConteudo) {
+    throw new Error(
+      `Não encontrei "${titulo}" cadastrado no catálogo. Cadastre o título antes de avisar — senão o botão do aviso não abre em lugar nenhum.`
+    );
+  }
 
   const { rows } = await pool.query<{ nr_id_telegram: number }>(
     `SELECT DISTINCT nr_id_telegram FROM "SOLICITACOES_DRAMA" WHERE ${CHAVE_TITULO} = ANY($1::text[])`,
@@ -128,7 +160,7 @@ export async function avisarSolicitacao(chaves: string[], titulo: string) {
           chat_id: nr_id_telegram,
           text: texto,
           ...(botUsername
-            ? { reply_markup: { inline_keyboard: [[{ text: "🚀 Abrir Melreels", url: `https://t.me/${botUsername}` }]] } }
+            ? { reply_markup: { inline_keyboard: [[{ text: "🚀 Abrir Melreels", url: `https://t.me/${botUsername}?start=${cdConteudo}` }]] } }
             : {}),
         }),
       }).catch(() => {
