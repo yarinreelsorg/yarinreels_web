@@ -20,31 +20,38 @@ async function exigirAdmin() {
 const TAMANHO_MAXIMO_LOGO = 2 * 1024 * 1024; // 2MB
 const TIPOS_ACEITOS = ["image/png", "image/jpeg", "image/webp", "image/svg+xml", "image/gif"];
 
-export async function enviarLogoApp(formData: FormData): Promise<string> {
+// Erros esperados voltam como { erro } em vez de throw: em produção o Next
+// mascara a mensagem de exceções e o admin ficava sem saber o que deu errado.
+export async function enviarLogoApp(formData: FormData): Promise<{ url?: string; erro?: string }> {
   await exigirAdmin();
 
   const arquivo = formData.get("arquivo");
   if (!(arquivo instanceof File) || arquivo.size === 0) {
-    throw new Error("Selecione um arquivo de imagem.");
+    return { erro: "Selecione um arquivo de imagem." };
   }
   if (!TIPOS_ACEITOS.includes(arquivo.type)) {
-    throw new Error("Formato não aceito. Use PNG, JPG, WEBP, SVG ou GIF.");
+    return { erro: "Formato não aceito. Use PNG, JPG, WEBP, SVG ou GIF." };
   }
   if (arquivo.size > TAMANHO_MAXIMO_LOGO) {
-    throw new Error("Imagem muito grande — o limite é 2MB.");
+    return { erro: "Imagem muito grande — o limite é 2MB." };
   }
   if (!process.env.BLOB_READ_WRITE_TOKEN) {
-    throw new Error(
-      "Armazenamento não configurado — falta a variável BLOB_READ_WRITE_TOKEN (crie um Blob Store no painel da Vercel)."
-    );
+    return {
+      erro: "Armazenamento não configurado — falta a variável BLOB_READ_WRITE_TOKEN (crie um Blob Store no painel da Vercel).",
+    };
   }
 
   const extensao = arquivo.name.split(".").pop() || "png";
   const nomeArquivo = `apps-logos/${crypto.randomUUID()}.${extensao}`;
 
-  const blob = await put(nomeArquivo, arquivo, { access: "public" });
-
-  return blob.url;
+  try {
+    const blob = await put(nomeArquivo, arquivo, { access: "public" });
+    return { url: blob.url };
+  } catch (err) {
+    console.error("[apps] falha ao enviar logo:", err);
+    const motivo = err instanceof Error ? err.message : "erro desconhecido";
+    return { erro: `O armazenamento recusou o envio: ${motivo}` };
+  }
 }
 
 function revalidarTudo() {
@@ -53,11 +60,11 @@ function revalidarTudo() {
   revalidatePath("/catalogo");
 }
 
-export async function criarApp(nmApp: string, dsIcone: string) {
+export async function criarApp(nmApp: string, dsIcone: string): Promise<{ erro?: string }> {
   await exigirAdmin();
 
   const nome = nmApp.trim();
-  if (!nome) throw new Error("Informe o nome do app.");
+  if (!nome) return { erro: "Informe o nome do app." };
 
   const { rows: maxOrdem } = await pool.query<{ max: number | null }>(
     'SELECT MAX(nr_ordem) AS max FROM "APPS_NAVEGACAO"'
@@ -71,13 +78,14 @@ export async function criarApp(nmApp: string, dsIcone: string) {
     );
   } catch (err) {
     if (err && typeof err === "object" && "code" in err && err.code === "23505") {
-      throw new Error("Já existe um app com esse nome.");
+      return { erro: "Já existe um app com esse nome." };
     }
     throw err;
   }
 
   await registrarLog({ tp_acao: "CRIACAO", nm_entidade: "APPS_NAVEGACAO", ds_detalhes: { nome } });
   revalidarTudo();
+  return {};
 }
 
 export async function editarApp(cdApp: string, nmApp: string, dsIcone: string, nomeAntigo: string) {

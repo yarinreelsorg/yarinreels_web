@@ -18,6 +18,52 @@ function ehUrlImagem(valor: string) {
   return valor.startsWith("http://") || valor.startsWith("https://");
 }
 
+/** Testa no próprio navegador se o link é mesmo uma imagem. Link de
+ * "compartilhar" (ex: share.google) abre uma página, e o ícone ficava quebrado. */
+function imagemCarrega(url: string) {
+  return new Promise<boolean>((resolve) => {
+    const img = new window.Image();
+    const limite = window.setTimeout(() => resolve(false), 10000);
+    img.onload = () => {
+      window.clearTimeout(limite);
+      resolve(true);
+    };
+    img.onerror = () => {
+      window.clearTimeout(limite);
+      resolve(false);
+    };
+    img.src = url;
+  });
+}
+
+const ERRO_LINK_NAO_E_IMAGEM =
+  "Esse link não é uma imagem (links de compartilhamento, como share.google, não funcionam). Salve a imagem no aparelho e use o botão Upload.";
+
+/** Reduz a foto pra no máximo 512px antes de enviar: imagem grande de
+ * celular/print estourava o limite de envio. SVG e GIF vão como estão. */
+async function prepararLogo(arquivo: File): Promise<File> {
+  if (arquivo.type === "image/svg+xml" || arquivo.type === "image/gif") {
+    if (arquivo.size > 2 * 1024 * 1024) throw new Error("Imagem muito grande — o limite é 2MB.");
+    return arquivo;
+  }
+
+  const bitmap = await createImageBitmap(arquivo).catch(() => null);
+  if (!bitmap) throw new Error("Não consegui abrir essa imagem. Use PNG, JPG ou WEBP.");
+
+  const escala = Math.min(1, 512 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * escala));
+  canvas.height = Math.max(1, Math.round(bitmap.height * escala));
+  canvas.getContext("2d")?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+
+  const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/webp", 0.9));
+  if (!blob) throw new Error("Não consegui processar essa imagem.");
+  // Navegador sem suporte a WEBP devolve PNG — usa o tipo que veio de fato.
+  const extensao = blob.type === "image/webp" ? "webp" : "png";
+  return new File([blob], `logo.${extensao}`, { type: blob.type });
+}
+
 function IconePreview({ valor, className }: { valor: string; className?: string }) {
   if (ehUrlImagem(valor)) {
     return (
@@ -55,8 +101,12 @@ export default function AppsAdminClient({ appsIniciais }: { appsIniciais: AppNav
     setEnviandoLogo(true);
     try {
       const formData = new FormData();
-      formData.append("arquivo", arquivo);
-      const url = await enviarLogoApp(formData);
+      formData.append("arquivo", await prepararLogo(arquivo));
+      const { url, erro } = await enviarLogoApp(formData);
+      if (!url) {
+        toast.erro(erro ?? "Erro ao enviar a logo.");
+        return;
+      }
       aoConcluir(url);
       toast.sucesso("Logo enviada.");
     } catch (err) {
@@ -70,7 +120,15 @@ export default function AppsAdminClient({ appsIniciais }: { appsIniciais: AppNav
     if (!nomeNovo.trim()) return;
     setCriando(true);
     try {
-      await criarApp(nomeNovo, iconeNovo);
+      if (ehUrlImagem(iconeNovo.trim()) && !(await imagemCarrega(iconeNovo.trim()))) {
+        toast.erro(ERRO_LINK_NAO_E_IMAGEM);
+        return;
+      }
+      const { erro } = await criarApp(nomeNovo, iconeNovo);
+      if (erro) {
+        toast.erro(erro);
+        return;
+      }
       setApps((atual) => [
         ...atual,
         {
@@ -101,6 +159,10 @@ export default function AppsAdminClient({ appsIniciais }: { appsIniciais: AppNav
     if (!editandoId) return;
     setSalvandoEdicao(true);
     try {
+      if (ehUrlImagem(iconeEdicao.trim()) && !(await imagemCarrega(iconeEdicao.trim()))) {
+        toast.erro(ERRO_LINK_NAO_E_IMAGEM);
+        return;
+      }
       await editarApp(editandoId, nomeEdicao, iconeEdicao, nomeAntigo);
       setApps((atual) =>
         atual.map((a) =>
