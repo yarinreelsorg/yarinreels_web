@@ -16,6 +16,11 @@ function formatarData(iso: string) {
   });
 }
 
+function mensagemEnvio({ enviados = 0, falhas = 0 }: { enviados?: number; falhas?: number }) {
+  const base = `${enviados} cliente(s) avisado(s).`;
+  return falhas > 0 ? `${base} ${falhas} não receberam (podem ter bloqueado o bot).` : base;
+}
+
 export default function SolicitacoesAdminClient({
   solicitacoesIniciais,
 }: {
@@ -48,13 +53,17 @@ Nome do drama que vai aparecer no aviso:`,
 
     startTransition(async () => {
       try {
-        await avisarSolicitacao(
+        const resultado = await avisarSolicitacao(
           escolhidas.flatMap((s) => s.chaves),
           titulo
         );
+        if (resultado.erro) {
+          toast.erro(resultado.erro);
+          return;
+        }
         setSolicitacoes(solicitacoes.filter((item) => !selecionadas.includes(item.chave)));
         setSelecionadas([]);
-        toast.sucesso("Clientes avisados!");
+        toast.sucesso(mensagemEnvio(resultado));
       } catch (err) {
         toast.erro(err instanceof Error ? err.message : "Erro ao avisar os clientes.");
       }
@@ -90,10 +99,14 @@ Nome do drama que vai aparecer no aviso:`,
 
     startTransition(async () => {
       try {
-        await avisarSolicitacao(s.chaves, s.ds_titulo);
+        const resultado = await avisarSolicitacao(s.chaves, s.ds_titulo);
+        if (resultado.erro) {
+          toast.erro(resultado.erro);
+          return;
+        }
         setSolicitacoes(solicitacoes.filter((item) => item.chave !== s.chave));
         setSelecionadas((atual) => atual.filter((c) => c !== s.chave));
-        toast.sucesso("Clientes avisados!");
+        toast.sucesso(mensagemEnvio(resultado));
       } catch (err) {
         toast.erro(err instanceof Error ? err.message : "Erro ao avisar os clientes.");
       }

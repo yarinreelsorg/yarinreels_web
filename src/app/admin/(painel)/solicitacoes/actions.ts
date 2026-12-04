@@ -130,17 +130,25 @@ async function acharConteudoPorTitulo(titulo: string): Promise<string | null> {
  * O botão do aviso precisa saber pra qual filme abrir — antes ele só mandava
  * pra conversa com o bot (sem o ?start=, sem levar a lugar nenhum). Agora
  * busca o conteúdo cadastrado com esse título e linka direto nele, igual o
- * /start do bot já faz pros links de divulgação manuais. */
-export async function avisarSolicitacao(chaves: string[], titulo: string) {
-  if (chaves.length === 0) return;
+ * /start do bot já faz pros links de divulgação manuais.
+ *
+ * Erros esperados voltam em `erro`: em produção o Next esconde a mensagem de
+ * exceções lançadas por Server Actions. */
+export async function avisarSolicitacao(
+  chaves: string[],
+  titulo: string
+): Promise<{ erro?: string; enviados?: number; falhas?: number }> {
+  if (chaves.length === 0) return { erro: "Nenhum pedido selecionado." };
   const botToken = process.env.BOT_TOKEN;
-  if (!botToken) throw new Error("BOT_TOKEN não configurado neste app.");
+  if (!botToken) {
+    return { erro: "Falta a variável BOT_TOKEN nas Variables do serviço do site no Railway." };
+  }
 
   const cdConteudo = await acharConteudoPorTitulo(titulo);
   if (!cdConteudo) {
-    throw new Error(
-      `Não encontrei "${titulo}" cadastrado no catálogo. Cadastre o título antes de avisar — senão o botão do aviso não abre em lugar nenhum.`
-    );
+    return {
+      erro: `Não encontrei "${titulo}" no catálogo. Se o drama está cadastrado com outro nome, marque a caixinha do pedido, clique em "Avisar selecionados" e digite o nome igual ao do catálogo.`,
+    };
   }
 
   const { rows } = await pool.query<{ nr_id_telegram: number }>(
@@ -151,7 +159,7 @@ export async function avisarSolicitacao(chaves: string[], titulo: string) {
   const botUsername = process.env.NEXT_PUBLIC_TELEGRAM_BOT_USERNAME;
   const texto = `🎬 Boas notícias! O drama que você pediu, "${titulo}", já está disponível no Melreels!\n\nAbra o app e aproveite 🍿`;
 
-  await Promise.all(
+  const respostas = await Promise.all(
     rows.map(({ nr_id_telegram }) =>
       fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: "POST",
@@ -163,12 +171,25 @@ export async function avisarSolicitacao(chaves: string[], titulo: string) {
             ? { reply_markup: { inline_keyboard: [[{ text: "🚀 Abrir Melreels", url: `https://t.me/${botUsername}?start=${cdConteudo}` }]] } }
             : {}),
         }),
-      }).catch(() => {
-        // Cliente pode ter bloqueado o bot — não deve travar o aviso dos outros.
       })
+        .then(async (r) => ({
+          ok: r.ok,
+          motivo: r.ok ? "" : ((await r.json().catch(() => null))?.description ?? `HTTP ${r.status}`),
+        }))
+        // Cliente pode ter bloqueado o bot — não deve travar o aviso dos outros.
+        .catch(() => ({ ok: false, motivo: "falha de conexão com o Telegram" }))
     )
   );
 
+  // Se ninguém recebeu (token errado, Telegram fora), o pedido fica na lista.
+  const enviados = respostas.filter((r) => r.ok).length;
+  if (rows.length > 0 && enviados === 0) {
+    return {
+      erro: `Nenhum aviso foi entregue (Telegram: ${respostas[0].motivo}). O pedido continua na lista.`,
+    };
+  }
+
   await pool.query(`DELETE FROM "SOLICITACOES_DRAMA" WHERE ${CHAVE_TITULO} = ANY($1::text[])`, [chaves]);
   revalidatePath("/admin/solicitacoes");
+  return { enviados, falhas: respostas.length - enviados };
 }

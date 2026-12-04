@@ -43,7 +43,7 @@ Next.js 16 App Router (`src/app/`), React 19, TypeScript strict, Tailwind CSS v4
 - **Auth:** própria (bcrypt + JWT em cookie httpOnly) — sem Magic Link por enquanto
 - **Pagamentos:** Efí Bank via `sdk-node-apis-efi` (Pix + cartão)
 - **CDN de vídeo:** Bunny.net (HLS/DASH)
-- **Deploy:** Vercel + Cloudflare
+- **Deploy:** Railway + Cloudflare (imagens enviadas pelo admin continuam no Vercel Blob, via `BLOB_READ_WRITE_TOKEN`)
 
 ## Environment Variables
 

@@ -98,7 +98,7 @@ export async function enviarFotoStartBot(formData: FormData): Promise<string> {
   }
   if (!process.env.BLOB_READ_WRITE_TOKEN) {
     throw new Error(
-      "Armazenamento não configurado — falta a variável BLOB_READ_WRITE_TOKEN (crie um Blob Store no painel da Vercel)."
+      "Armazenamento não configurado — adicione a variável BLOB_READ_WRITE_TOKEN nas Variables do serviço no Railway."
     );
   }
 
