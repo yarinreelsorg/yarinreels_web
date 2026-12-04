@@ -1,12 +1,16 @@
 "use server";
 
 import { pool } from "@/lib/db";
+import { getSessaoAdmin } from "@/lib/admin-auth";
+import { normalizarTitulo } from "./normalizar";
 import { revalidatePath } from "next/cache";
 
 // Chave SQL: ignora maiúsculas/minúsculas e espaços sobrando (inclusive
 // duplos no meio). É o "nome exato" de um pedido — usada igual no SELECT, no
 // DELETE e no aviso. A junção de nomes parecidos é feita depois, em JS.
 const CHAVE_TITULO = `lower(regexp_replace(trim(ds_titulo), '\\s+', ' ', 'g'))`;
+
+export type FilmeCatalogo = { cd_conteudo: string; nm_titulo: string };
 
 export type SolicitacaoAgrupada = {
   /** Identificador estável do grupo na UI (= primeira chave SQL). */
@@ -18,19 +22,46 @@ export type SolicitacaoAgrupada = {
   variacoes: string[];
   total: number;
   ultima_solicitacao: string;
+  /** Filme do catálogo que bate com o pedido, se houver. */
+  filme: FilmeCatalogo | null;
 };
 
-/** Forma comparável do título: sem acento, sem pontuação, minúsculo. */
-function normalizarTitulo(titulo: string) {
-  return titulo
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+async function exigirAdmin() {
+  if (!(await getSessaoAdmin())) {
+    throw new Error("Sessão expirada — faça login novamente.");
+  }
+}
+
+export async function listarCatalogoParaAviso(): Promise<FilmeCatalogo[]> {
+  await exigirAdmin();
+  const { rows } = await pool.query<FilmeCatalogo>(
+    `SELECT cd_conteudo, nm_titulo FROM "CONTEUDOS" ORDER BY ts_criacao DESC`
+  );
+  return rows;
+}
+
+/** Procura os nomes pedidos no catálogo: primeiro o nome igual, depois um
+ * título que contenha o pedido inteiro. A segunda regra exige 3+ palavras,
+ * senão um pedido como "minha esposa" bateria com um filme qualquer. */
+function acharFilme(
+  pedidos: string[],
+  catalogo: (FilmeCatalogo & { norm: string })[]
+): FilmeCatalogo | null {
+  const normas = pedidos.map(normalizarTitulo).filter(Boolean);
+  const achado =
+    catalogo.find((f) => normas.includes(f.norm)) ??
+    catalogo.find((f) =>
+      normas.some((n) => n.split(" ").length >= 3 && ` ${f.norm} `.includes(` ${n} `))
+    );
+  return achado ? { cd_conteudo: achado.cd_conteudo, nm_titulo: achado.nm_titulo } : null;
 }
 
 export async function listarSolicitacoesAgrupadas(): Promise<SolicitacaoAgrupada[]> {
+  await exigirAdmin();
+  const catalogo = (await listarCatalogoParaAviso()).map((f) => ({
+    ...f,
+    norm: normalizarTitulo(f.nm_titulo),
+  }));
   const { rows } = await pool.query<{
     chave: string;
     ds_titulo: string;
@@ -84,6 +115,10 @@ export async function listarSolicitacoesAgrupadas(): Promise<SolicitacaoAgrupada
           .map((m) => m.ds_titulo),
         total: membros.reduce((soma, m) => soma + m.total, 0),
         ultima: Math.max(...membros.map((m) => m.ultima)),
+        filme: acharFilme(
+          [principal, ...membros.filter((m) => m !== principal)].map((m) => m.ds_titulo),
+          catalogo
+        ),
       };
     })
     .sort((a, b) => b.ultima - a.ultima)
@@ -93,6 +128,7 @@ export async function listarSolicitacoesAgrupadas(): Promise<SolicitacaoAgrupada
 /** Remove todos os pedidos daquele(s) título(s) — usado quando o drama já
  * foi trazido pro catálogo (ou quando o pedido era spam/duplicata de grafia). */
 export async function excluirSolicitacao(chaves: string[]) {
+  await exigirAdmin();
   if (chaves.length === 0) return;
   await pool.query(
     `DELETE FROM "SOLICITACOES_DRAMA" WHERE ${CHAVE_TITULO} = ANY($1::text[])`,
@@ -101,54 +137,35 @@ export async function excluirSolicitacao(chaves: string[]) {
   revalidatePath("/admin/solicitacoes");
 }
 
-/** Acha o conteúdo do catálogo que corresponde ao título do pedido — primeiro
- * por nome exato (normalizado), senão por aproximação (ILIKE). Sem isso o
- * botão do aviso não tinha como saber PRA QUAL filme linkar. */
-async function acharConteudoPorTitulo(titulo: string): Promise<string | null> {
-  const { rows: exato } = await pool.query<{ cd_conteudo: string }>(
-    `SELECT cd_conteudo FROM "CONTEUDOS"
-     WHERE lower(regexp_replace(trim(nm_titulo), '\\s+', ' ', 'g')) = lower(regexp_replace(trim($1), '\\s+', ' ', 'g'))
-     ORDER BY ts_criacao DESC
-     LIMIT 1`,
-    [titulo]
-  );
-  if (exato[0]) return exato[0].cd_conteudo;
-
-  const { rows: aproximado } = await pool.query<{ cd_conteudo: string }>(
-    `SELECT cd_conteudo FROM "CONTEUDOS" WHERE nm_titulo ILIKE $1 ORDER BY ts_criacao DESC LIMIT 1`,
-    [`%${titulo}%`]
-  );
-  return aproximado[0]?.cd_conteudo ?? null;
-}
-
 /** Avisa por Telegram todo mundo que pediu aquele(s) título(s) (já trazido
  * pro catálogo) e remove os pedidos da lista. Aceita várias chaves (grafias
  * diferentes do mesmo drama): cada cliente recebe UM aviso só, mesmo que
  * tenha pedido mais de uma das grafias — mesmo bot do Mini App legado,
  * chamando a API HTTP do Telegram direto (esse app não roda o bot).
  *
- * O botão do aviso precisa saber pra qual filme abrir — antes ele só mandava
- * pra conversa com o bot (sem o ?start=, sem levar a lugar nenhum). Agora
- * busca o conteúdo cadastrado com esse título e linka direto nele, igual o
- * /start do bot já faz pros links de divulgação manuais.
+ * O botão do aviso abre direto o filme escolhido (`?start=`), igual o /start
+ * do bot já faz pros links de divulgação manuais.
  *
  * Erros esperados voltam em `erro`: em produção o Next esconde a mensagem de
  * exceções lançadas por Server Actions. */
 export async function avisarSolicitacao(
   chaves: string[],
-  titulo: string
+  cdConteudo: string
 ): Promise<{ erro?: string; enviados?: number; falhas?: number }> {
+  await exigirAdmin();
   if (chaves.length === 0) return { erro: "Nenhum pedido selecionado." };
   const botToken = process.env.BOT_TOKEN;
   if (!botToken) {
     return { erro: "Falta a variável BOT_TOKEN nas Variables do serviço do site no Railway." };
   }
 
-  const cdConteudo = await acharConteudoPorTitulo(titulo);
-  if (!cdConteudo) {
-    return {
-      erro: `Não encontrei "${titulo}" no catálogo. Se o drama está cadastrado com outro nome, marque a caixinha do pedido, clique em "Avisar selecionados" e digite o nome igual ao do catálogo.`,
-    };
+  const { rows: filmes } = await pool.query<{ nm_titulo: string }>(
+    `SELECT nm_titulo FROM "CONTEUDOS" WHERE cd_conteudo = $1`,
+    [cdConteudo]
+  );
+  const titulo = filmes[0]?.nm_titulo;
+  if (!titulo) {
+    return { erro: "Esse filme não está mais no catálogo. Atualize a página e escolha de novo." };
   }
 
   const { rows } = await pool.query<{ nr_id_telegram: number }>(

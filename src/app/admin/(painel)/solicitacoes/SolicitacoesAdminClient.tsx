@@ -4,7 +4,13 @@ import { useState, useTransition } from "react";
 import { motion } from "motion/react";
 import { useToast } from "@/components/admin/ToastProvider";
 import Reveal from "@/components/motion/Reveal";
-import { avisarSolicitacao, excluirSolicitacao, type SolicitacaoAgrupada } from "./actions";
+import {
+  avisarSolicitacao,
+  excluirSolicitacao,
+  type FilmeCatalogo,
+  type SolicitacaoAgrupada,
+} from "./actions";
+import EscolherFilmeModal from "./EscolherFilmeModal";
 
 function formatarData(iso: string) {
   return new Date(iso).toLocaleString("pt-BR", {
@@ -23,8 +29,10 @@ function mensagemEnvio({ enviados = 0, falhas = 0 }: { enviados?: number; falhas
 
 export default function SolicitacoesAdminClient({
   solicitacoesIniciais,
+  catalogo,
 }: {
   solicitacoesIniciais: SolicitacaoAgrupada[];
+  catalogo: FilmeCatalogo[];
 }) {
   const toast = useToast();
   const [isPending, startTransition] = useTransition();
@@ -37,37 +45,45 @@ export default function SolicitacoesAdminClient({
       atual.includes(chave) ? atual.filter((c) => c !== chave) : [...atual, chave]
     );
 
-  // Junta as grafias selecionadas num aviso só por cliente: quem pediu mais
-  // de uma delas recebe uma única mensagem (o dedupe é feito no servidor).
-  const aoAvisarSelecionadas = () => {
-    const escolhidas = solicitacoes.filter((s) => selecionadas.includes(s.chave));
-    if (escolhidas.length === 0) return;
+  const [soNoCatalogo, setSoNoCatalogo] = useState(false);
+  // Pedidos aguardando o admin escolher o filme na busca do catálogo.
+  const [escolhendo, setEscolhendo] = useState<SolicitacaoAgrupada[] | null>(null);
 
-    const titulo = window.prompt(
-      `Avisar os clientes de ${escolhidas.length} título(s) selecionado(s) com UMA mensagem só.
+  // Várias grafias viram um aviso só: quem pediu mais de uma recebe uma única
+  // mensagem (o dedupe é feito no servidor).
+  const enviarAviso = (pedidos: SolicitacaoAgrupada[], filme: FilmeCatalogo) => {
+    const total = pedidos.reduce((soma, s) => soma + s.total, 0);
+    if (
+      !window.confirm(
+        `Avisar por Telegram (${total} pedido(s)) que "${filme.nm_titulo}" já está disponível? Isso remove da lista.`
+      )
+    )
+      return;
 
-Nome do drama que vai aparecer no aviso:`,
-      escolhidas[0].ds_titulo
-    )?.trim();
-    if (!titulo) return;
-
+    const removidas = pedidos.map((s) => s.chave);
     startTransition(async () => {
       try {
         const resultado = await avisarSolicitacao(
-          escolhidas.flatMap((s) => s.chaves),
-          titulo
+          pedidos.flatMap((s) => s.chaves),
+          filme.cd_conteudo
         );
         if (resultado.erro) {
           toast.erro(resultado.erro);
           return;
         }
-        setSolicitacoes(solicitacoes.filter((item) => !selecionadas.includes(item.chave)));
-        setSelecionadas([]);
+        setSolicitacoes((atual) => atual.filter((s) => !removidas.includes(s.chave)));
+        setSelecionadas((atual) => atual.filter((c) => !removidas.includes(c)));
+        setEscolhendo(null);
         toast.sucesso(mensagemEnvio(resultado));
       } catch (err) {
         toast.erro(err instanceof Error ? err.message : "Erro ao avisar os clientes.");
       }
     });
+  };
+
+  const aoAvisarSelecionadas = () => {
+    const escolhidas = solicitacoes.filter((s) => selecionadas.includes(s.chave));
+    if (escolhidas.length > 0) setEscolhendo(escolhidas);
   };
 
   const aoExcluir = (s: SolicitacaoAgrupada) => {
@@ -90,31 +106,14 @@ Nome do drama que vai aparecer no aviso:`,
   };
 
   const aoAvisar = (s: SolicitacaoAgrupada) => {
-    if (
-      !window.confirm(
-        `Avisar ${s.total} cliente(s) por Telegram que "${s.ds_titulo}" já está disponível? Isso remove o pedido da lista.`
-      )
-    )
-      return;
-
-    startTransition(async () => {
-      try {
-        const resultado = await avisarSolicitacao(s.chaves, s.ds_titulo);
-        if (resultado.erro) {
-          toast.erro(resultado.erro);
-          return;
-        }
-        setSolicitacoes(solicitacoes.filter((item) => item.chave !== s.chave));
-        setSelecionadas((atual) => atual.filter((c) => c !== s.chave));
-        toast.sucesso(mensagemEnvio(resultado));
-      } catch (err) {
-        toast.erro(err instanceof Error ? err.message : "Erro ao avisar os clientes.");
-      }
-    });
+    if (s.filme) enviarAviso([s], s.filme);
+    else setEscolhendo([s]);
   };
 
-  const filtradas = solicitacoes.filter((s) =>
-    s.ds_titulo.toLowerCase().includes(busca.toLowerCase())
+  const totalNoCatalogo = solicitacoes.filter((s) => s.filme).length;
+  const filtradas = solicitacoes.filter(
+    (s) =>
+      (!soNoCatalogo || s.filme) && s.ds_titulo.toLowerCase().includes(busca.toLowerCase())
   );
 
   return (
@@ -129,14 +128,26 @@ Nome do drama que vai aparecer no aviso:`,
         </p>
       </div>
 
-      <div className="max-w-md">
+      <div className="flex flex-wrap items-center gap-4">
         <input
           type="text"
           placeholder="Buscar título..."
           value={busca}
           onChange={(e) => setBusca(e.target.value)}
-          className="w-full bg-[#0D0A1A] border border-[rgba(139,92,246,0.3)] focus:border-[#9D4EDD] focus:outline-none rounded-[6px] py-2 px-4 text-white text-sm"
+          className="w-full max-w-md bg-[#0D0A1A] border border-[rgba(139,92,246,0.3)] focus:border-[#9D4EDD] focus:outline-none rounded-[6px] py-2 px-4 text-white text-sm"
         />
+        <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-[#A78BFA]">
+          <input
+            type="checkbox"
+            checked={soNoCatalogo}
+            onChange={(e) => {
+              setSoNoCatalogo(e.target.checked);
+              setSelecionadas([]);
+            }}
+            className="h-4 w-4 cursor-pointer accent-[#9D4EDD]"
+          />
+          Só os que já estão no catálogo ({totalNoCatalogo})
+        </label>
       </div>
 
       {selecionadas.length > 0 && (
@@ -224,6 +235,21 @@ Nome do drama que vai aparecer no aviso:`,
                       </td>
                       <td className="px-6 py-4">
                         <span className="font-semibold">{s.ds_titulo}</span>
+                        {s.filme && (
+                          <span className="mt-1 flex flex-wrap items-center gap-2">
+                            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-bold text-emerald-300">
+                              ✓ No catálogo: {s.filme.nm_titulo}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isPending}
+                              onClick={() => setEscolhendo([s])}
+                              className="cursor-pointer text-[11px] font-semibold text-[#A78BFA] underline hover:text-white disabled:opacity-50"
+                            >
+                              é outro filme
+                            </button>
+                          </span>
+                        )}
                         {s.variacoes.length > 0 && (
                           <span className="mt-0.5 block text-[11px] text-[#A78BFA]/70">
                             Também pedido como: {s.variacoes.join(" · ")}
@@ -264,6 +290,16 @@ Nome do drama que vai aparecer no aviso:`,
           </div>
         )}
       </Reveal>
+
+      {escolhendo && (
+        <EscolherFilmeModal
+          pedido={escolhendo.map((s) => s.ds_titulo).join(" · ")}
+          catalogo={catalogo}
+          desabilitado={isPending}
+          onEscolher={(filme) => enviarAviso(escolhendo, filme)}
+          onFechar={() => setEscolhendo(null)}
+        />
+      )}
     </div>
   );
 }
